@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "跨通道上下文压缩守护",
+    "description": "DeepSeek 官方通道继续交给 bili 折叠；WorkBuddy 等 bili 管不到的通道，在上游真实用量达到阈值时提前触发 DSH 原生压缩，避免长会话一发即死。"
+  }
+}

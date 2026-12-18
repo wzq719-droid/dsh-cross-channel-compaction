@@ -1,0 +1,43 @@
+# Insert after billion-context so the guard is live for every Agent.
+#
+# No provider/model lists here. Route ownership and real window limits are
+# detected at runtime (see docs/DETAIL.md):
+#   - who is compressing this session is asked from bili itself: the local
+#     proxy origin in ~/.local/state/billion-context/proxy-origin is queried at
+#     GET /__bili/plugin/status?conversationId=<session id>, which reports the
+#     model bili last handled and its own folded context size;
+#   - folded   = bili handled this session for the current model and its folded
+#                context is far below the local surface estimate (do not compact);
+#   - open     = bili does not know the session / is not installed / its record
+#                is for another model or stale (compact natively when armed);
+#   - unknown  = bili handles the model but the numbers do not prove folding;
+#                fall back to the behavioural fingerprint below (conservative).
+#   - every open lane is compacted natively once real usage crosses the ratio
+#     of its effective window (or the optional absolute safety line);
+#   - a route's real window is learned from upstream overflow errors and from
+#     successful usage that disproves a stale cap.
+- insert:
+    - id: cross-channel-compaction
+      name: '@local/dsh-cross-channel-compaction/engine'
+      config:
+        # Trigger when predicted real prompt usage reaches this fraction of the
+        # effective context window (adapter declaration capped by learned limit).
+        realUsageThresholdRatio: 0.5
+        # Optional absolute safety line (0 disables it). Not the primary rule.
+        absoluteTokenThreshold: 350000
+        headroomTokens: 65536
+        retainRatio: 0.16
+        # Behavioural fallback fingerprint, used only when bili status is
+        # unknown/unreachable: folded when reported prompt stays below
+        # foldSignatureRatio of the local estimate, below foldHardRatio of it
+        # in the latest sample, and ΔP/ΔL stays under foldSlopeThreshold over
+        # at least foldMinSamples samples.
+        foldSignatureRatio: 0.85
+        foldHardRatio: 0.35
+        foldSlopeThreshold: 0.9
+        foldMinSamples: 2
+        # bili's contextTokensAt may lag the session's latest settled message by
+        # at most this much and still count as "bili handled that turn".
+        biliSettleToleranceMs: 60000
+        # Explicit exemptions are optional and empty by default.
+        reservedProviders: []

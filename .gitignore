@@ -1,0 +1,12 @@
+# Node / tooling junk
+node_modules/
+*.log
+*.tmp
+*.tmp.*
+.DS_Store
+Thumbs.db
+
+# Local audit / ledger data (never publish machine-specific state)
+audit.jsonl
+routes.json
+.cross-channel-compaction/

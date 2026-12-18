@@ -1,0 +1,37 @@
+{
+  "name": "@local/dsh-cross-channel-compaction",
+  "version": "1.2.0",
+  "description": "A general-purpose DSH plugin for users who have billion-context (bili) installed: keeps context compaction working after switching models. Auto-detects who owns each session; no provider/model lists needed.",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "icon": "icon.svg",
+  "engines": {
+    "dsh": ">=0.3.0-rc.1"
+  },
+  "exports": {
+    ".": "./engine.js",
+    "./engine": "./engine.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "engine.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "test",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test:pure": "node --test test/pure.test.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

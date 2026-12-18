@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Cross-channel compaction guard",
+    "description": "Keeps bili folding on DeepSeek lanes; on lanes bili cannot see (WorkBuddy and other relays), triggers DSH native compaction early from real provider usage so long sessions never die on a single oversized request."
+  }
+}
