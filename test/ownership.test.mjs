@@ -14,6 +14,8 @@ const { Context } = req('@deepseek-ai/cordis')
 const { scopeTarget } = req('@deepseek-ai/dsh-scope')
 const { apply, normalizeConfig, DEFAULTS } = await import('../engine.js')
 const BasicCompactionEngine = req('@deepseek-ai/dsh-compaction-basic').default
+const { KNOWN_SESSION_EVENT_TYPES } = req('@deepseek-ai/dsh-session')
+const { restoreReleasedV4Artifact } = req('@deepseek-ai/dsh-session-format-v3-to-v4')
 const counts = { engine: 0 }
 const origCompactIfNeeded = BasicCompactionEngine.prototype.compactIfNeeded
 BasicCompactionEngine.prototype.compactIfNeeded = function (...args) {
@@ -109,6 +111,13 @@ function firePreStep(ctx, session, selection) {
   return ctx.waterfall(scopeTarget(agent, undefined), 'agent/pre-step',
     { agent, messages: [], turn: 1, step: 1, signal: new AbortController().signal, modelSelection: selection },
     async () => ({ kind: 'enter', messages: [] }))
+}
+
+// The loop serial-awaits `agent/turn-stopping` right before it appends
+// `turn/end`; the plugin's settlement backstop compacts there (turn-safe).
+function fireTurnStopping(ctx, agent, turn = 1) {
+  return ctx.serial(scopeTarget(agent, undefined), 'agent/turn-stopping',
+    { agent, turn, signal: new AbortController().signal })
 }
 
 function auditRows(dir) {
@@ -219,15 +228,19 @@ test('ownership stale: session settled long after bili stamped its record → re
   // Now real usage samples arrive through the plugin's own session/event
   // listener. Each settlement is stamped after bili's last contextTokensAt
   // (500 s ago) by far more than the tolerance, so bili's record is stale.
+  // The settlement itself only records numbers; the guard runs at the
+  // turn-safe `agent/turn-stopping` hook.
   t.setUsage(520000, 450000)
   t.ctx.emit(scopeTarget({ id: s.id }, undefined), 'session/event', s, {
     type: 'assistant/message',
     data: { message: { source: { provider: 'relay-x', model: 'm' } }, usage: { inputTokens: 520000, outputTokens: 500 } },
   })
   await new Promise(r => setTimeout(r, 30))
+  assert.equal(auditRows(dir).filter(r => r.kind === 'guard').length, 0, 'settlement alone must not start compaction')
+  await fireTurnStopping(t.ctx, agent, 1)
   const guards = auditRows(dir).filter(r => r.kind === 'guard')
   const last = guards.at(-1)
-  assert.ok(last, 'backstop guard ran from the settled usage: ' + JSON.stringify(auditRows(dir).map(r => r.kind + ':' + (r.bail || r.reason || r.msg || ''))).slice(0, 900))
+  assert.ok(last, 'backstop guard ran at turn-stopping: ' + JSON.stringify(auditRows(dir).map(r => r.kind + ':' + (r.bail || r.reason || r.msg || ''))).slice(0, 900))
   assert.ok(last.ownership, 'guard row carries ownership: ' + JSON.stringify(last).slice(0, 700))
   assert.equal(last.ownership.state, 'open', JSON.stringify(last).slice(0, 900))
   assert.equal(last.ownership.reason, 'bili-status-stale')
@@ -239,12 +252,13 @@ test('ownership stale: session settled long after bili stamped its record → re
     type: 'assistant/message',
     data: { message: { source: { provider: 'relay-x', model: 'm' } }, usage: { inputTokens: 560000, outputTokens: 500 } },
   })
-  await new Promise(r => setTimeout(r, 60))
+  await new Promise(r => setTimeout(r, 30))
+  await fireTurnStopping(t.ctx, agent, 1)
   const after = auditRows(dir).filter(r => r.kind === 'guard').at(-1)
   assert.equal(after.ownership.state, 'open', 'stale bili record no longer vetoes')
   assert.equal(after.ownership.reason, 'bili-status-stale')
   assert.equal(after.verdict, 'open')
-  assert.equal(after.bail, 'compacted', 'the backstop compacts the lane once it has enough real evidence')
+  assert.equal(after.bail, 'compacted', 'the turn-safe backstop compacts the lane once it has enough real evidence')
 })
 
 test('ownership open: no bili state directory at all (bili not installed) → every lane is compacted', async () => {
@@ -313,7 +327,7 @@ test('ownership cache: repeated checks within the window reuse the verdict; a ro
   assert.equal(g.ownership.reason, 'bili-handled-other-model')
 })
 
-test('backstop: an IM-style session whose pre-step never reaches the plugin is still compacted after settlement', async () => {
+test('backstop: an IM-style session whose pre-step never reaches the plugin is still compacted at turn-stopping', async () => {
   const t = makeCtx()
   const dir = newDir('ccc-own-im-')
   const s = makeSession('im-relay', 'm', 'im-session-1')
@@ -329,9 +343,12 @@ test('backstop: an IM-style session whose pre-step never reaches the plugin is s
       data: { message: { source: { provider: 'im-relay', model: 'm' } }, usage: { inputTokens: p, outputTokens: 200 } },
     })
     await new Promise(r => setTimeout(r, 30))
+    // Nothing may start from the settlement event itself.
+    assert.equal(counts.engine, 0, 'no compaction started from the session/event emit')
+    await fireTurnStopping(t.ctx, agent, 1)
   }
   const guards = auditRows(dir).filter(r => r.kind === 'guard')
-  assert.ok(guards.length >= 1, 'backstop guard ran')
+  assert.ok(guards.length >= 1, 'backstop guard ran at turn-stopping')
   assert.equal(guards.at(-1).bail, 'compacted')
   assert.equal(counts.engine, 1, 'compacted exactly once')
   assert.equal(t.calls.summary, 1)
@@ -406,4 +423,174 @@ test('re-entrancy: a second pre-step while a compaction is in flight is skipped,
   assert.equal(counts.engine, 1, 'engine driven once; overlapping guard saw the lock')
   const rows = auditRows(dir).filter(r => r.kind === 'guard')
   assert.ok(rows.some(r => r.bail === 'already-compacting'), 'overlap was reported as already-compacting: ' + JSON.stringify(rows.map(r => r.bail)))
+})
+
+// ---- regression: turn/end must never land inside an open compaction ----
+// Incident 2026-12-18: the final assistant/message of a turn settled -> the
+// old backstop compacted from that settlement -> the agent loop closed the
+// turn while the summary was still streaming -> DSH's loader rejected the
+// session with "SessionFormatError: turn/end crosses an open compaction".
+// These tests model the agent loop's real order (assistant/message settles,
+// then step/end, then awaited agent/turn-stopping, then turn/end) and use the
+// HOST's own v4 validator (restoreReleasedV4Artifact + KNOWN_SESSION_EVENT_TYPES)
+// as the judge. The session is an in-memory fake; nothing touches real logs.
+
+function validArtifact(s) {
+  return { header: { version: 4, id: s.id, createdAt: 1, isSeeded: false, delegationDepth: 0 }, inheritedEventCount: 0, events: s._events }
+}
+
+test('regression: settlement at the end of a turn never compacts before the turn closes (no turn/end inside a compaction)', async () => {
+  const t = makeCtx()
+  const dir = newDir('ccc-own-ordering-')
+  const s = makeSession('relay-ordering', 'm', 'sid-ordering')
+  const agent = { session: s, options: { provider: 'relay-ordering', model: 'm' } }
+  t.agents.set(s.id, agent)
+  // A completed turn 1, then turn 2 opens and runs a few steps.
+  s.append('turn/start', { turn: 1 })
+  s.append('step/start', { turn: 1, step: 1 })
+  s.append('system/message', { turn: 1, step: 1, message: { id: 'sys', role: 'system', content: [{ type: 'text', text: 'sys' }], source: { kind: 'system-prompt' } } }, { surfaceOp: 'append' })
+  s.append('user/message', { id: 'u1', role: 'user', content: [{ type: 'text', text: 'old' }], source: { kind: 'user' } }, { surfaceOp: 'append' })
+  s.append('assistant/message', { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'old reply' }], source: { kind: 'model', provider: 'relay-ordering', model: 'm' } }, stream: [] }, { surfaceOp: 'append' })
+  s.append('step/end', { turn: 1, step: 1 })
+  s.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  s.append('turn/start', { turn: 2 })
+  await mount(t.ctx, dir, biliDirFor(origin))
+  const fire = (turn, step) => t.ctx.waterfall(scopeTarget(agent, undefined), 'agent/pre-step',
+    { agent, messages: [], turn, step, signal: new AbortController().signal, modelSelection: { provider: 'relay-ordering', model: 'm' } },
+    async () => ({ kind: 'enter', messages: [] }))
+  // Two low pre-steps build the 2 samples needed to leave cold start (still below both thresholds).
+  for (const [turn, step, p, l] of [[2, 1, 300000, 300000], [2, 2, 320000, 320000]]) {
+    t.setUsage(p, l)
+    await fire(turn, step)
+    s.append('step/start', { turn, step })
+    s.append('user/message', { id: 'u' + step, role: 'user', content: [{ type: 'text', text: 'q' + step }], source: { kind: 'user' } }, { surfaceOp: 'append' })
+    s.append('assistant/message', { turn, step, message: { id: 'a' + step, role: 'assistant', content: [{ type: 'text', text: 'r' + step }], source: { kind: 'model', provider: 'relay-ordering', model: 'm' } }, stream: [], usage: { inputTokens: p - 433, outputTokens: 433 } }, { surfaceOp: 'append' })
+    s.append('step/end', { turn, step })
+  }
+  assert.equal(counts.engine, 0, 'nothing compacted during warmup')
+  // Final step of turn 2: the assistant settles above the absolute threshold.
+  t.setUsage(350040, 382794)
+  s.append('step/start', { turn: 2, step: 3 })
+  s.append('user/message', { id: 'u3', role: 'user', content: [{ type: 'text', text: 'latest' }], source: { kind: 'user' } }, { surfaceOp: 'append' })
+  const settled = s.append('assistant/message', { turn: 2, step: 3, message: { id: 'a3', role: 'assistant', content: [{ type: 'text', text: 'latest reply' }], source: { kind: 'model', provider: 'relay-ordering', model: 'm' } }, stream: [], usage: { inputTokens: 349607, outputTokens: 433 } }, { surfaceOp: 'append' })
+  t.ctx.emit(scopeTarget({ id: s.id }, undefined), 'session/event', s, settled)
+  // Give the event loop time: the OLD code started compaction right here (setTimeout 0).
+  await new Promise(r => setTimeout(r, 60))
+  assert.equal(counts.engine, 0, 'settlement alone must not start a compaction while the turn is closing')
+  assert.equal(s._events.filter(e => e.type === 'compaction/start').length, 0)
+  // The loop closes the step and awaits the serial turn-stopping hooks.
+  s.append('step/end', { turn: 2, step: 3 })
+  await fireTurnStopping(t.ctx, agent, 2)
+  assert.equal(counts.engine, 1, 'compaction ran at the awaited turn-stopping boundary')
+  assert.equal(s._events.filter(e => e.type === 'compaction/end').length, 1)
+  // Only after the awaited hook returns does the loop append turn/end.
+  s.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  // Order: the whole compaction transaction precedes turn/end.
+  const types = s._events.map(e => e.type)
+  const endIdx = types.lastIndexOf('turn/end')
+  const startIdx = types.indexOf('compaction/start')
+  const compEndIdx = types.indexOf('compaction/end')
+  assert.ok(startIdx > 0 && compEndIdx > startIdx && endIdx > compEndIdx, 'order: ' + types.slice(-8).join(' | '))
+  // The host's own validator accepts the resulting log.
+  restoreReleasedV4Artifact(validArtifact(s), KNOWN_SESSION_EVENT_TYPES)
+  // And the validator really is strict: the same events with turn/end moved
+  // back between compaction/start and compaction/end are rejected — this is
+  // exactly what the old backstop produced.
+  const broken = { ...validArtifact(s), events: s._events.map(e => ({ ...e })) }
+  const turnEnd = broken.events.find(e => e.type === 'turn/end' && e.data.turn === 2)
+  const startEv = broken.events.find(e => e.type === 'compaction/start')
+  broken.events = broken.events.filter(e => e !== turnEnd)
+  broken.events.splice(broken.events.indexOf(startEv) + 1, 0, turnEnd)
+  broken.events.forEach((e, i) => { e.seq = i })
+  assert.throws(() => restoreReleasedV4Artifact(broken, KNOWN_SESSION_EVENT_TYPES), /crosses an open compaction/)
+})
+
+test('regression: a failing summary during turn-stopping is contained and the turn still closes legally', async () => {
+  const t = makeCtx()
+  const dir = newDir('ccc-own-orderfail-')
+  const s = makeSession('relay-orderfail', 'm', 'sid-orderfail')
+  const agent = { session: s, options: { provider: 'relay-orderfail', model: 'm' } }
+  t.agents.set(s.id, agent)
+  s.append('turn/start', { turn: 1 })
+  s.append('step/start', { turn: 1, step: 1 })
+  s.append('system/message', { turn: 1, step: 1, message: { id: 'sys', role: 'system', content: [{ type: 'text', text: 'sys' }], source: { kind: 'system-prompt' } } }, { surfaceOp: 'append' })
+  s.append('user/message', { id: 'u1', role: 'user', content: [{ type: 'text', text: 'old' }], source: { kind: 'user' } }, { surfaceOp: 'append' })
+  s.append('assistant/message', { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'old reply' }], source: { kind: 'model', provider: 'relay-orderfail', model: 'm' } }, stream: [] }, { surfaceOp: 'append' })
+  s.append('step/end', { turn: 1, step: 1 })
+  s.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  s.append('turn/start', { turn: 2 })
+  await mount(t.ctx, dir, biliDirFor(origin))
+  const fire = (turn, step) => t.ctx.waterfall(scopeTarget(agent, undefined), 'agent/pre-step',
+    { agent, messages: [], turn, step, signal: new AbortController().signal, modelSelection: { provider: 'relay-orderfail', model: 'm' } },
+    async () => ({ kind: 'enter', messages: [] }))
+  for (const [turn, step, p, l] of [[2, 1, 300000, 300000], [2, 2, 320000, 320000]]) {
+    t.setUsage(p, l)
+    await fire(turn, step)
+    s.append('step/start', { turn, step })
+    s.append('user/message', { id: 'u' + step, role: 'user', content: [{ type: 'text', text: 'q' + step }], source: { kind: 'user' } }, { surfaceOp: 'append' })
+    s.append('assistant/message', { turn, step, message: { id: 'a' + step, role: 'assistant', content: [{ type: 'text', text: 'r' + step }], source: { kind: 'model', provider: 'relay-orderfail', model: 'm' } }, stream: [], usage: { inputTokens: p - 433, outputTokens: 433 } }, { surfaceOp: 'append' })
+    s.append('step/end', { turn, step })
+  }
+  // The summary call fails (upstream exploded): the engine closes compaction/end with an error.
+  t.ctx.get('llm').stream = async function* () { throw new Error('upstream exploded') }
+  t.setUsage(350040, 382794)
+  s.append('step/start', { turn: 2, step: 3 })
+  s.append('user/message', { id: 'u3', role: 'user', content: [{ type: 'text', text: 'latest' }], source: { kind: 'user' } }, { surfaceOp: 'append' })
+  const settled = s.append('assistant/message', { turn: 2, step: 3, message: { id: 'a3', role: 'assistant', content: [{ type: 'text', text: 'latest reply' }], source: { kind: 'model', provider: 'relay-orderfail', model: 'm' } }, stream: [], usage: { inputTokens: 349607, outputTokens: 433 } }, { surfaceOp: 'append' })
+  t.ctx.emit(scopeTarget({ id: s.id }, undefined), 'session/event', s, settled)
+  await new Promise(r => setTimeout(r, 40))
+  s.append('step/end', { turn: 2, step: 3 })
+  // Must resolve (not throw) so the loop can append turn/end.
+  await fireTurnStopping(t.ctx, agent, 2)
+  s.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+  // Failed attempt closed its bracket; no checkpoint landed.
+  assert.equal(s._events.filter(e => e.type === 'compaction/start').length, 1)
+  assert.equal(s._events.filter(e => e.type === 'compaction/end').length, 1)
+  const endEv = s._events.find(e => e.type === 'compaction/end')
+  assert.ok(endEv.data.error, 'compaction/end records the failure')
+  assert.equal(s.surface.replaceGeneration, 1, 'no checkpoint from the failed summary')
+  const guard = auditRows(dir).filter(r => r.kind === 'guard').at(-1)
+  assert.equal(guard.bail, 'compact-error')
+  restoreReleasedV4Artifact(validArtifact(s), KNOWN_SESSION_EVENT_TYPES)
+})
+
+test('regression: turn-stopping with no settlement is a no-op; the next pre-step still compacts on recorded evidence', async () => {
+  const t = makeCtx()
+  const dir = newDir('ccc-own-nostop-')
+  const s = makeSession('relay-next', 'm', 'sid-next')
+  seed(s, 'relay-next', 'm')
+  const agent = { session: s, options: { provider: 'relay-next', model: 'm' } }
+  t.agents.set(s.id, agent)
+  await mount(t.ctx, dir, biliDirFor(origin))
+  // A turn that ends without any settlement: turn-stopping must not touch anything.
+  await fireTurnStopping(t.ctx, agent, 1)
+  assert.equal(counts.engine, 0)
+  assert.equal(auditRows(dir).filter(r => r.kind === 'guard').length, 0)
+  // Two settlements arrive. The first turn-stopping after settlement 1 runs the
+  // guard (cold start: 1 sample only, no compaction). The turn then ends WITHOUT
+  // a turn-stopping that could compact (e.g. aborted turn), and settlement 2
+  // arrives; the evidence must still be picked up by the next pre-step.
+  t.setUsage(520000, 450000)
+  t.ctx.emit(scopeTarget({ id: s.id }, undefined), 'session/event', s, {
+    type: 'assistant/message',
+    data: { message: { source: { provider: 'relay-next', model: 'm' } }, usage: { inputTokens: 520000, outputTokens: 200 } },
+  })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(counts.engine, 0, 'settlement alone never compacts')
+  await fireTurnStopping(t.ctx, agent, 1)
+  assert.equal(counts.engine, 0, 'cold start: one sample is not enough')
+  t.setUsage(560000, 470000)
+  t.ctx.emit(scopeTarget({ id: s.id }, undefined), 'session/event', s, {
+    type: 'assistant/message',
+    data: { message: { source: { provider: 'relay-next', model: 'm' } }, usage: { inputTokens: 560000, outputTokens: 200 } },
+  })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(counts.engine, 0, 'settlement alone never compacts')
+  await firePreStep(t.ctx, s, { provider: 'relay-next', model: 'm' })
+  assert.equal(counts.engine, 1, 'next pre-step compacts using the recorded settlement')
+  assert.equal(auditRows(dir).filter(r => r.kind === 'guard').at(-1).bail, 'compacted')
+  // And a turn-stopping that follows a pre-step which already compacted must
+  // not run a second compaction on the same evidence (gap gate / no longer armed).
+  await fireTurnStopping(t.ctx, agent, 1)
+  assert.equal(counts.engine, 1, 'no second compaction from turn-stopping after pre-step')
 })

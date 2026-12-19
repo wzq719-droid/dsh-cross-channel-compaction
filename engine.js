@@ -590,7 +590,6 @@ export function apply(ctx, rawConfig = {}) {
   const summaryTargets = new WeakMap() // session -> { provider, model } for our own summarize()
   const ownershipCache = new WeakMap() // session -> { key, at, value }
   const compacting = new WeakSet()     // sessions with a compaction transaction in flight
-  const pendingBackstop = new WeakSet() // sessions with a deferred post-settlement check queued
   const summarizing = new WeakSet()    // sessions whose own summary call is streaming
   let disposed = false
 
@@ -856,7 +855,7 @@ export function apply(ctx, rawConfig = {}) {
     const beforeGen = session.surface?.replaceGeneration ?? 0
     // One compaction transaction per session at a time. The engine itself also
     // refuses concurrent runs, but a check-then-act race between the pre-step
-    // guard and the post-settlement backstop would surface as a failed run.
+    // guard and the turn-stopping backstop would surface as a failed run.
     if (compacting.has(session)) return { ok: false, reason: 'already-compacting' }
     compacting.add(session)
     try {
@@ -1252,22 +1251,35 @@ export function apply(ctx, rawConfig = {}) {
     }
   })
 
-  // Channel-agnostic backstop: IM (QQ/Feishu) sessions drive agents through the
-  // same ctx.agents but their pre-step may not reach this plugin's scope. Watch
-  // committed assistant messages instead and run the SAME guard.
+  // Channel-agnostic safety net: IM (QQ/Feishu) sessions drive agents through
+  // the same ctx.agents, and their pre-step may not always reach this plugin's
+  // scope. Watch committed assistant messages for real usage, then let the
+  // SAME guard run at a host-awaited, turn-safe boundary.
   //
-  // Conflict rules (learned the hard way):
-  //  - The listener body only records numbers and schedules work; it never
-  //    awaits or compacts inside the emit path, so it cannot block or alter
-  //    the reply path.
+  // Why the backstop no longer compacts straight from a settlement (v1.2.0
+  // incident, session "爸爸的插件小能手"):
+  //  - `session/event` for the final assistant message of a turn is emitted
+  //    BEFORE the loop appends `step/end` and `turn/end`. Compaction started
+  //    there (even deferred with setTimeout 0) runs while the turn is closing:
+  //    the native engine only checks for an open turn when it starts and does
+  //    not lock the turn, so `turn/end` landed between `compaction/start` and
+  //    `compaction/end`. The log then fails DSH's loader with
+  //    "SessionFormatError: turn/end crosses an open compaction".
+  //  - The safe places are ones the host awaits inside an open turn:
+  //    `agent/pre-step` (already handled above) and `agent/turn-stopping`,
+  //    which the loop serial-awaits right before it writes `turn/end`.
+  //  - So the listener below only RECORDS numbers. The compaction itself is
+  //    attempted in `offTurnStopping` (and again at the next `agent/pre-step`).
+  //
+  // Conflict rules:
+  //  - The listener body never awaits or compacts inside the emit path.
   //  - Settlements produced while a compaction transaction (or our own summary
-  //    call) is in flight are NOT conversation evidence and never trigger
-  //    anything: the engine's summary call is itself a model call whose usage
-  //    lands here, and reacting to it made the backstop race the transaction
-  //    ("session surface changed during summarization").
-  //  - The deferred check re-verifies at run time and maybeCompact/runEngine
-  //    hold per-session `compacting` + `hasActiveCompaction` gates, so a
-  //    pre-step guard and this backstop can never run two compactions at once.
+  //    call) is in flight are NOT conversation evidence: the engine's summary
+  //    call is itself a model call whose usage lands here, and reacting to it
+  //    made the backstop race the transaction ("session surface changed during
+  //    summarization").
+  //  - `compacting`, `hasActiveCompaction` and the `already-compacting` gate in
+  //    maybeCompact still make double compaction impossible.
   //  - The record is stored per session (settledUsage) because tokenMeter's
   //    contextPressure is last-wins and may already describe another call.
   const settledUsage = new WeakMap()
@@ -1304,23 +1316,37 @@ export function apply(ctx, rawConfig = {}) {
           settledUsage.set(session, { provider, model, prompt, total, localSurface, at: Date.now() })
         }
       }
-      if (!agent || !provider || !model || !(total > 0)) return
-      // Post-settlement check, deferred off the emit path. It uses the settled
-      // record as evidence (the request that just finished went to this route).
-      if (pendingBackstop.has(session)) return
-      pendingBackstop.add(session)
-      setTimeout(() => {
-        pendingBackstop.delete(session)
-        if (disposed || compacting.has(session) || summarizing.has(session)) return
-        const evidence = settledUsage.get(session)
-        Promise.resolve()
-          .then(() => maybeCompact(agent, undefined, { provider, model }, evidence && evidence.provider === provider && evidence.model === model ? evidence : undefined))
-          .catch((error) => {
-            log('warn', `cross-channel-compaction: session-event backstop error: ${errorMessage(error).slice(0, 300)}`)
-          })
-      }, 0)
+      // No compaction here: this emit fires before the loop closes the step
+      // and the turn. The recorded settlement is picked up by the awaited
+      // turn-safe hooks below (`agent/turn-stopping`, then `agent/pre-step`).
     } catch (error) {
       log('warn', `cross-channel-compaction: session-event listener error: ${errorMessage(error).slice(0, 300)}`)
+    }
+  })
+
+  // Turn-safe backstop: `agent/turn-stopping` is serial-awaited by the loop
+  // right before it appends `turn/end`, with the turn still open. Compaction
+  // awaited here finishes (compaction/start … compaction/end) before the turn
+  // closes, so the durable log keeps a legal order. A failure is contained:
+  // the turn still ends normally and the next pre-step tries again.
+  const offTurnStopping = ctx.on('agent/turn-stopping', async (payload) => {
+    try {
+      const agent = payload && payload.agent
+      const session = agent && agent.session
+      if (!agent || !session || disposed) return
+      const signal = payload.signal
+      if (signal && signal.aborted) return
+      const evidence = settledUsage.get(session)
+      if (!evidence || !evidence.provider || !evidence.model) return
+      const selection = { provider: evidence.provider, model: evidence.model }
+      const beforeTriggered = state.get(session)?.triggeredSeq ?? 0
+      await maybeCompact(agent, signal, selection, evidence)
+      // If a compaction really ran, the settlement it used describes the
+      // PRE-compaction surface: drop it so the next pre-step cannot act on
+      // stale evidence (the next assistant reply will record fresh usage).
+      if ((state.get(session)?.triggeredSeq ?? 0) !== beforeTriggered) settledUsage.delete(session)
+    } catch (error) {
+      log('warn', `cross-channel-compaction: turn-stopping backstop error: ${errorMessage(error).slice(0, 300)}`)
     }
   })
 
@@ -1329,6 +1355,7 @@ export function apply(ctx, rawConfig = {}) {
     try { offStep() } catch {}
     try { offError() } catch {}
     try { offSessionEvent() } catch {}
+    try { offTurnStopping() } catch {}
   }, 'cross-channel-compaction.cleanup')
   log('info', `cross-channel-compaction: armed — auto-detecting lanes (no provider/model lists); fold signature ${cfg.foldSignatureRatio}/hard ${cfg.foldHardRatio}/slope ${cfg.foldSlopeThreshold}; compact at ${(cfg.realUsageThresholdRatio * 100).toFixed(0)}% of effective window or ${cfg.absoluteTokenThreshold} tokens; audit → ${audit.file}`)
 }

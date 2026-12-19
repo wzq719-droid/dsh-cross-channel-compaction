@@ -17,7 +17,7 @@ bili 会折叠它经手的流量，并让 DSH 原生自动压缩在预设里保�
 - **提前触发**：按「预测的真实 prompt 用量 ≥ 有效窗口 × 50%」或可选的绝对安全线（默认 350000）触发。窗口先取适配器声明值，再用真实溢出报文学习上限；成功用量反超旧上限时自动作废旧值。
 - **摘要走当前路由**：继承 DSH 内置 `BasicCompactionEngine`，把摘要调用固定到**当前选中的路由**，绝不回头调上一条已应答的路由（那条可能正是 bili 的通道）。
 - **溢出学习 + 一次重试**：上游报上下文溢出时学习真实窗口、压一次、重试该 step 一次；整段摘要自身放不下时退一步只压预算内的一段前缀。
-- **跨通道兜底**：IM（QQ / 飞书等）会话的 `agent/pre-step` 可能进不了插件作用域，插件监听 `session/event` 的结算，用同一个 guard 异步检查（绝不阻塞回复路径）。
+- **跨通道兜底**：IM（QQ / 飞书等）会话的 `agent/pre-step` 可能进不了插件作用域，插件监听 `session/event` 的结算只做记账（真实用量、学到的上限、作废过期上限），真正压缩放在宿主 `await` 的 `agent/turn-stopping` 串行点（或下一轮 `agent/pre-step`）——**绝不会在 turn 收尾的空档里启动压缩**，日志不会出现 `turn/end` 落在未闭合压缩事务中间的非法交错。
 - **防重入**：同一会话同时只允许一个压缩事务；压缩期间（包括摘要调用自身的用量结算）到达的事件不会触发第二次压缩。
 - **冷启动保守**：新路由先攒 2 个真实样本；样本不够时不压。
 - **全可选配置**：默认值即可用；`reservedProviders` 可显式豁免某个 provider，`modelWindows` 可手动覆盖窗口（都不需要）。
@@ -85,7 +85,7 @@ ELECTRON_RUN_AS_NODE=1 "<DSH 安装目录>/DeepSeek Harness.exe" --test test/gua
 
 - 宿主模块定位：`test/host.mjs` 会从 `DSH_INSTALL_DIR` / `DSH_PROFILE_DIR` / `DSH_TEST_ANCHOR`（指向宿主 `package.json` 或 `@deepseek-ai/dsh` 目录）或当前可执行文件推断，不硬编码路径。
 - 所有测试都在系统临时目录里跑（`auditDir` / `biliStateDir` 指向 tmp），**不会写真实 `~/.dsh/cross-channel-compaction`，也不会碰真实 bili 状态**；`ownership.test.mjs` 用本地 mock HTTP 扮演 bili 的状态接口。
-- 测试覆盖：指纹/阈值/账本/配置（13）、guard 决策与原生引擎（12）、归属判定 / IM 兜底 / 防重入（12）、摘要路由与截断（3）、导出面（1）。
+- 测试覆盖：指纹/阈值/账本/配置（13）、guard 决策与原生引擎（12）、归属判定 / IM 兜底 / 防重入 / turn 收尾时序回归（15）、摘要路由与截断（3）、导出面（1）。
 
 ## 已知边界与诚实披露
 

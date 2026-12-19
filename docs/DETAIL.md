@@ -62,13 +62,15 @@
 两条路径，共用同一个 `maybeCompact` guard 和同一把每会话 `compacting` 锁：
 
 1. **`agent/pre-step`**：在 `next()` 之后（不改写 step 决策、不拦请求），用 `modelSelection` 作为当前路由；若本会话最近一次结算属于同一路由，把它作为证据。
-2. **`session/event` 兜底（IM / QQ 等 pre-step 可能进不了插件作用域的会话）**：`assistant/message` 结算时只做三件同步小事——写审计、用真实用量校验/作废学到的上限、记下本会话的 `settledUsage`；随后 `setTimeout 0` 把检查排到 emit 路径之外。到点若该会话正在压缩（`compacting`）或本次结算来自我们自己的摘要调用（`summarizing`）则直接放弃。
+2. **`session/event` 只记账 + `agent/turn-stopping` 收尾压缩（IM / QQ 等 pre-step 可能进不了插件作用域的会话）**：`assistant/message` 结算时只做同步小事——写审计、用真实用量校验/作废学到的上限、记下本会话的 `settledUsage`；**监听器本身不再发起任何压缩**。真正压缩发生在宿主 `await` 的 `agent/turn-stopping` 串行点（`offTurnStopping`）：此时 turn 仍然开着，摘要完成后 `compaction/end` 先落盘、`turn/end` 后落盘，合法；没赶上（例如被中止）则由下一轮 `agent/pre-step` 用记下的 `settledUsage` 继续尝试。
+
+> **为什么不能从结算事件里直接压（v1.2.0 真机事故，2026-12-18）**：一轮最后一条 `assistant/message` 的 `session/event` 是在 `step/end`、`turn/end` 之前发出的。旧版在监听器里 `setTimeout(0)` 开压；原生 `compactSurfaceRegion` 只在开始前查一次「有没有 open turn」，压缩期间不锁 turn，于是 agent loop 的 `finally` 把 `turn/end` 写进了 `compaction/start` 与 `compaction/end` 中间。摘要照常提交成功，但会话重开时 DSH 加载校验报 `SessionFormatError: turn/end crosses an open compaction`。宿主 `agent/turn-stopping` 是串行 await 的终止检查点，在它里面 await 压缩即可让 turn 等压缩结束再关闭。
 
 防重入规则（此前线上 `session surface changed during summarization` 的根因）：
 
 - 摘要是独立的模型调用，它的用量结算也会触发 `session/event`。`compacting` / `summarizing` 标记期间收到的结算**不算对话证据、不触发任何检查**。
 - `runEngine` 与 `compactPartialPrefix` 在驱动引擎前拿 `compacting.add(session)`，`finally` 释放；`maybeCompact` 在锁被占时记录 `already-compacting` 并返回；`agent/request-error` 同样先查锁和 `hasActiveCompaction(session)`（未闭合的 `compaction/start`）。
-- `session/event` 监听器本身绝不 `await`、绝不抛错；所有异常只记审计 / 日志，聊天继续。
+- `session/event` 监听器本身绝不 `await`、绝不抛错；所有异常只记审计 / 日志，聊天继续。`agent/turn-stopping` 的异常同样被包住，不会阻止 turn 结束。
 
 ## 配置（全部可选）
 
@@ -95,7 +97,7 @@
 - 诊断：`<home>/cross-channel-compaction/audit.jsonl`
   - `apply`：加载时的阈值 / 归属相关配置；
   - `guard`：每次检查的 `route/used/source/win/learned/threshold/ratio/localSurface/verdict/samples/ownership/bail`（`bail` 取值：`compacted`、`not-armed`、`cold-start`、`folding-guard`、`gap`、`already-compacting`、`active-compaction`、`native-present`、`compact-error` 等）；
-  - `assistant-usage`、`overflow-learned`、`overflow-recovery`、`cap-invalidated`、`engine` / `engine-adopted`、`log`。
+  - `assistant-usage`、`overflow-learned`、`overflow-recovery`、`cap-invalidated`、`engine` / `engine-adopted`、`log`。`assistant-usage` 只是记账；压缩由随后的 `guard` 行（`bail: compacted` 等）体现。
   - 路由账本 `routes.json` 只存数字（学到的窗口、最大成功用量、最近样本、校准），不含提示词正文与任何凭据。
 - 不要拿已经超限的老会话或正在聊的会话做实验；用新会话验证。
 - 测试（都在 `test/`）：
