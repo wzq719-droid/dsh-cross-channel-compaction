@@ -51,10 +51,10 @@
   - 小窗口自动封顶输出预留（≤50% 窗口）与 headroom（≤10% 窗口），不会因大输出上限算出负预算。
 - 预测用量：优先用「本会话最近一次真实结算的 total + 此后本地表面的增长」；否则若请求头与路由匹配且 `tokenMeter.measure` 基线为 `usage` 用锚点；再否则用本地估算 × 该路由学到的校准系数（`P/L`，未学过用 `defaultCalibration`）。**切换路由绝不复用上一条路由的 usage。**
 - 只有 `verdict === 'open'` 且（真实用量 ≥ 阈值，或 ≥ `absoluteTokenThreshold`）才触发。`absoluteTokenThreshold`（默认 350000，设 0 关闭）只是可选的额外安全线，不是主判据。
-- **冷启动保守**：样本少于 `foldMinSamples`（默认 2）时即使 bili 说 open 也先不压；拿到 2 个真实样本后的下一次检查才可能触发。
+- **冷启动保守，超窗强制**：样本少于 `foldMinSamples`（默认 2）时即使 bili 说 open 也先不压；拿到 2 个真实样本后的下一次检查才可能触发。**例外**：预测 prompt 已经 `used ≥ 有效窗口` 时（`verdict` 为 `unknown` 且不是 `folded`），不再等样本，直接进入压缩，audit 的 `guard` 行带 `forced: 'over-window'`。`folded` 永不强制。
 - **摘要固定走当前选中的路由**：继承原生 `BasicCompactionEngine` 并覆盖 `summarize`，目标为当前 `agent/modelSelection`，绝不回头调「上一条已应答路由」（从 DeepSeek 官方切到 WorkBuddy 时那条是 bili）。重放 system + tools + 旧消息 + 最终指令，`purpose:'compaction'`，不走 agent loop、不递归。`maxTokens` 夹到适配器 `defaultMaxTokens` 与「有效窗口 − 摘要输入估算 − 安全余量」。
 - 摘要空输出、截断（MAX_TOKENS）、含图片、不小于被替换内容一律拒绝提交，fail-open 返回原请求。
-- **溢出学习 + 重试**：`agent/request-error` 命中上下文溢出 → 学真实窗口（有 `M` 用 `M`；只有 `N` 用 `N−1`）→ 压缩一次并 `{ kind:'retry' }`，每 step 仅一次。若整段历史摘要自身超窗，退一步只压一段预算内、更早、边界平衡的前缀（`compactRegion`）。
+- **溢出学习 + 迭代前缀压缩**：`agent/request-error` 命中上下文溢出 → 学真实窗口（有 `M` 用 `M`；只有 `N` 用 `N−1`）→ 先试整段 `compactIfNeeded`；若整段历史摘要自身超窗或失败，退到 `compactPartialPrefix`：每轮重新 `measure`，选「剩余输入预算内、更早、边界平衡的最大前缀」调 `compactRegion`，**循环直到 `surfaceTokens ≤ win`、没有可压前缀、某轮失败或达到 `partialMaxRounds`（默认 16）**；至少成功压掉一轮才 `{ kind:'retry' }`，每 step 仅一次。`overflow-recovery` 审计行带 `rounds` / `shadowedTotal`；单轮失败记 `partial-compact-failed`（含 `round`）。压完重置该路由样本。
 - **防双压**：检测到当前 agent 或应用根上已有**别人的**原生 compaction 服务（如用户关了 bili 的原生引擎回来了）就跳过本插件，不挂自己的引擎。本插件自己的引擎用 `ctx.isolate('compaction')` 挂在**私有作用域**里，不占用应用根的 `compaction` 服务名：既不遮蔽别人，热重载后也不会和上一个实例残留的引擎撞名（旧版曾挂在根上导致 `service "compaction" has been registered`）。实例自己的引擎带 `__crossChannelCompactionOwn` 标记，Cordis 每次 `ctx.get()` 给新代理，所以靠标记而不是引用相等来认自己；根上若残留着带此标记的旧引擎，`hasNativeCompaction` 认它为自己人、不误判为外来压缩器，但新实例只驱动自己作用域里的引擎。
 
 ## 触发路径与防冲突
@@ -89,6 +89,7 @@
 | `reservedProviders` | `[]` | 可选显式豁免（旧 `biliProviders` 作为别名接受）；默认空 |
 | `modelWindows` | `[]` | 可选手动窗口覆盖（旧字段保留）；默认空 |
 | `overflowRecovery` | true | 溢出自愈开关 |
+| `partialMaxRounds` | 16 | 溢出自愈里「部分前缀压缩」最多迭代几轮（1–64） |
 | `audit` / `auditDir` / `learnedRoutesFile` | true / `~/.dsh/cross-channel-compaction` | 诊断审计与路由账本位置 |
 
 ## 验证与回滚
@@ -97,7 +98,8 @@
 - 诊断：`<home>/cross-channel-compaction/audit.jsonl`
   - `apply`：加载时的阈值 / 归属相关配置；
   - `guard`：每次检查的 `route/used/source/win/learned/threshold/ratio/localSurface/verdict/samples/ownership/bail`（`bail` 取值：`compacted`、`not-armed`、`cold-start`、`folding-guard`、`gap`、`already-compacting`、`active-compaction`、`native-present`、`compact-error` 等）；
-  - `assistant-usage`、`overflow-learned`、`overflow-recovery`、`cap-invalidated`、`engine` / `engine-adopted`、`log`。`assistant-usage` 只是记账；压缩由随后的 `guard` 行（`bail: compacted` 等）体现。
+    - 超窗强制的 `compacted` 行额外带 `forced: "over-window"`；
+  - `assistant-usage`、`overflow-learned`、`overflow-recovery`（成功行带 `rounds` / `shadowedTotal`）、`partial-compact-failed`、`cap-invalidated`、`engine` / `engine-adopted`、`log`。`assistant-usage` 只是记账；压缩由随后的 `guard` 行（`bail: compacted` 等）体现。
   - 路由账本 `routes.json` 只存数字（学到的窗口、最大成功用量、最近样本、校准），不含提示词正文与任何凭据。
 - 不要拿已经超限的老会话或正在聊的会话做实验；用新会话验证。
 - 测试（都在 `test/`）：

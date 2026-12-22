@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.2.2] — 2026-12-22
+
+### Fixed — cold-start over-window and one-shot partial compaction
+
+- **Over-window forced compaction**: a route still in cold start (fewer than
+  `foldMinSamples` real samples) used to stay conservative even when the
+  predicted prompt already filled or exceeded the effective window
+  (`used >= win`). It now attempts compaction immediately in that case; the
+  audit `guard` row carries `forced: "over-window"`. A lane already judged
+  `folded` (bili folding it) is never forced, and a cold-start route below its
+  window keeps waiting for samples as before.
+- **Iterative partial-prefix overflow recovery**: when whole-history
+  summarization cannot fit the window, `compactPartialPrefix` used to compact a
+  single earlier prefix and give up. It now loops — re-measuring the surface
+  after every round, choosing the largest balanced prefix that still leaves
+  room for the summary request, and calling `compactRegion` again — until the
+  surface is back inside the window, no prefix fits, a round fails, the signal
+  aborts, or `partialMaxRounds` (default 16) is reached. A retry is only
+  returned when at least one round actually shrank the surface. Audit:
+  `overflow-recovery` gains `rounds` / `shadowedTotal`; a failed round is
+  `partial-compact-failed` with `round`.
+- New config key `partialMaxRounds` (default 16, clamped 1–64).
+
+### Tests
+
+- Four regressions in `test/guard.test.mjs`: over-window cold-start is forced
+  and audited; below-window cold-start stays conservative and a `folded` lane is
+  never forced; overflow recovery on a 100k window over an 810k surface
+  iterates several prefixes back inside the window with one balanced
+  compaction bracket per round; a failing first prefix reports failure, lands
+  no checkpoint and closes its brackets.
+- 13 pure + 36 integration = 49 tests, all green.
+
 ## [1.2.1] — 2026-12-20
 
 ### Fixed — turn-safe settlement backstop

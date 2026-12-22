@@ -445,6 +445,9 @@ export const DEFAULTS = {
   foldMinLocalGrowthTokens: 500,
   foldMinLocalGrowthRatio: 0.01,
   defaultCalibration: 1.0,
+  // Overflow recovery keeps compacting earlier prefixes until the surface is
+  // back inside the window (or no prefix fits / a round fails).
+  partialMaxRounds: 16,
   // Budget safety caps for small windows.
   maxOutputReserveRatio: 0.5,
   maxHeadroomRatio: 0.1,
@@ -492,6 +495,7 @@ export function normalizeConfig(raw) {
   cfg.foldMinLocalGrowthTokens = num(cfg.foldMinLocalGrowthTokens, 500, { min: 0, integer: true })
   cfg.foldMinLocalGrowthRatio = num(cfg.foldMinLocalGrowthRatio, 0.01, { min: 0, max: 1 })
   cfg.defaultCalibration = num(cfg.defaultCalibration, 1.0, { min: 0.1, max: 10 })
+  cfg.partialMaxRounds = num(cfg.partialMaxRounds, 16, { min: 1, max: 64, integer: true })
   cfg.maxOutputReserveRatio = num(cfg.maxOutputReserveRatio, 0.5, { min: 0.05, max: 0.95 })
   cfg.maxHeadroomRatio = num(cfg.maxHeadroomRatio, 0.1, { min: 0, max: 0.5 })
   cfg.summarySafetyMarginTokens = num(cfg.summarySafetyMarginTokens, 2048, { min: 0, integer: true })
@@ -877,6 +881,14 @@ export function apply(ctx, rawConfig = {}) {
    * Best-effort partial compaction when the whole history cannot be summarized
    * inside the target window: pick the largest earlier balanced prefix that fits
    * the remaining input budget and compact just that span.
+   *
+   * One prefix is rarely enough when the surface is far past the window (e.g.
+   * 1M tokens on a 100k model): the first replacement only shrinks it by the
+   * shadowed prefix. So keep going — every round re-measures the surface and
+   * picks the largest prefix that still leaves room for the summary request —
+   * until the surface is back inside the window, no prefix fits, or a round
+   * fails. Stops on abort, on any non-shrinking round, and after
+   * `cfg.partialMaxRounds`.
    */
   const compactPartialPrefix = async (agent, target, info, signal) => {
     const eng = await getEngine()
@@ -886,63 +898,86 @@ export function apply(ctx, rawConfig = {}) {
     if (!meter) return null
     const win = effectiveWindow(target.provider, target.model, info?.context?.contextWindow, ledger.learnedWindow(target.provider, target.model), cfg.modelWindows)
     if (!win) return null
-    const measurement = meter.measure(session)
-    const nodes = measurement.nodes || []
-    const surface = session.surface?.nodes || []
-    if (nodes.length === 0 || nodes.length !== surface.length) return null
-    let firstIdx = 0
-    try {
-      const head = session.eventAt(surface[0])
-      if (head && head.type === 'system/message') firstIdx = 1
-    } catch {}
-    if (firstIdx >= nodes.length - 1) return null
     const adapterCap = Number.isFinite(info?.defaultMaxTokens) && info.defaultMaxTokens > 0 ? info.defaultMaxTokens : cfg.maxTokens
     const summaryMax = Math.min(cfg.maxTokens, adapterCap)
-    let used = firstIdx === 1 ? (Number(nodes[0].heuristicTokens) || 0) : 0
     const maxInput = win - summaryMax - cfg.summarySafetyMarginTokens
-    let lastIdx = firstIdx - 1
-    for (let i = firstIdx; i < nodes.length; i += 1) {
-      const cost = Number(nodes[i].heuristicTokens) || 0
-      if (used + cost > maxInput) break
-      used += cost
-      lastIdx = i
-    }
     const balancedAfter = typeof loaded.toolPairingBalancedAfter === 'function' ? loaded.toolPairingBalancedAfter : null
     const balancedBefore = typeof loaded.toolPairingBalancedBefore === 'function' ? loaded.toolPairingBalancedBefore : null
-    while (lastIdx > firstIdx) {
-      let okAfter = true
-      if (balancedAfter) { try { okAfter = balancedAfter(session, surface[lastIdx]) === true } catch { okAfter = false } }
-      if (okAfter) break
-      lastIdx -= 1
-    }
-    if (lastIdx <= firstIdx) return null
-    let startIdx = firstIdx
-    if (balancedBefore) {
-      while (startIdx < lastIdx) {
-        let okBefore = false
-        try { okBefore = balancedBefore(session, surface[startIdx]) === true } catch { okBefore = false }
-        if (okBefore) break
-        startIdx += 1
-      }
-    }
-    if (startIdx >= lastIdx) return null
+    const beforeGen = session.surface?.replaceGeneration ?? 0
     if (compacting.has(session)) return null
     summaryTargets.set(session, { provider: target.provider, model: target.model })
-    const beforeGen = session.surface?.replaceGeneration ?? 0
     compacting.add(session)
+    let result = null
+    let last = null
+    let shadowedTotal = 0
+    let rounds = 0
+    let shrunk = false
     try {
-      const result = await eng.compactRegion(surface[startIdx], surface[lastIdx], agent, signal || new AbortController().signal)
-      const afterGen = session.surface?.replaceGeneration ?? 0
-      if (afterGen !== beforeGen) {
-        ledger.resetSamples(target.provider, target.model)
-        return { result, beforeGen, afterGen, start: surface[startIdx], end: surface[lastIdx] }
+      while (rounds < cfg.partialMaxRounds) {
+        if (signal && signal.aborted) break
+        const measurement = meter.measure(session)
+        const nodes = measurement.nodes || []
+        const surface = session.surface?.nodes || []
+        if (nodes.length === 0 || nodes.length !== surface.length) break
+        const surfaceTokens = Number(measurement.surfaceTokens) || 0
+        // Back inside the window: the next retry has a real chance.
+        if (surfaceTokens > 0 && surfaceTokens <= win) break
+        let firstIdx = 0
+        try {
+          const head = session.eventAt(surface[0])
+          if (head && head.type === 'system/message') firstIdx = 1
+        } catch {}
+        if (firstIdx >= nodes.length - 1) break
+        let used = firstIdx === 1 ? (Number(nodes[0].heuristicTokens) || 0) : 0
+        let lastIdx = firstIdx - 1
+        for (let i = firstIdx; i < nodes.length; i += 1) {
+          const cost = Number(nodes[i].heuristicTokens) || 0
+          if (used + cost > maxInput) break
+          used += cost
+          lastIdx = i
+        }
+        while (lastIdx > firstIdx) {
+          let okAfter = true
+          if (balancedAfter) { try { okAfter = balancedAfter(session, surface[lastIdx]) === true } catch { okAfter = false } }
+          if (okAfter) break
+          lastIdx -= 1
+        }
+        if (lastIdx <= firstIdx) break
+        let startIdx = firstIdx
+        if (balancedBefore) {
+          while (startIdx < lastIdx) {
+            let okBefore = false
+            try { okBefore = balancedBefore(session, surface[startIdx]) === true } catch { okBefore = false }
+            if (okBefore) break
+            startIdx += 1
+          }
+        }
+        if (startIdx >= lastIdx) break
+        const roundBeforeGen = session.surface?.replaceGeneration ?? 0
+        const rangeStart = surface[startIdx]
+        const rangeEnd = surface[lastIdx]
+        let round
+        try {
+          round = await eng.compactRegion(rangeStart, rangeEnd, agent, signal || new AbortController().signal)
+        } catch (error) {
+          audit.write('partial-compact-failed', { sid: session.id, provider: target.provider, model: target.model, round: rounds + 1, error: errorMessage(error).slice(0, 300) })
+          break
+        }
+        const roundAfterGen = session.surface?.replaceGeneration ?? 0
+        if (roundAfterGen === roundBeforeGen) break
+        shrunk = true
+        rounds += 1
+        result = round
+        last = { start: rangeStart, end: rangeEnd }
+        shadowedTotal += Number(round?.shadowedTokenCount) || 0
       }
-    } catch (error) {
-      audit.write('partial-compact-failed', { sid: session.id, provider: target.provider, model: target.model, error: errorMessage(error).slice(0, 300) })
     } finally {
       compacting.delete(session)
     }
-    return null
+    const afterGen = session.surface?.replaceGeneration ?? 0
+    if (!shrunk || afterGen === beforeGen) return null
+    ledger.resetSamples(target.provider, target.model)
+    return { result: result ?? {}, beforeGen, afterGen, start: last?.start, end: last?.end, rounds, shadowedTotal }
   }
 
   // ---- ownership: who is compressing this lane? ----
@@ -1138,13 +1173,19 @@ export function apply(ctx, rawConfig = {}) {
     }
 
     if (verdict === 'folded') return trace('folding-guard', base)
-    if (verdict !== 'open') return trace('cold-start', base)
+    // Cold start stays conservative while there is headroom to spare. But when
+    // the predicted prompt already fills the whole window, waiting for clean
+    // samples guarantees an overflow on the very next request: try to compact
+    // now. Only 'unknown' is forced — a 'folded' verdict already returned above.
+    const overWindow = used >= win
+    const forcedOverWindow = verdict !== 'open' && overWindow
+    if (verdict !== 'open' && !forcedOverWindow) return trace('cold-start', base)
 
     const armedByRatio = used >= threshold
     const armedByAbsolute = cfg.absoluteTokenThreshold > 0 && used >= cfg.absoluteTokenThreshold
     if (!armedByRatio && !armedByAbsolute) return trace('not-armed', { ...base, armed: false })
 
-    const armed = { ...base, armed: true }
+    const armed = { ...base, armed: true, ...(forcedOverWindow ? { forced: 'over-window' } : {}) }
     let st = state.get(session)
     if (!st) { st = { triggeredSeq: 0 }; state.set(session, st) }
     const seq = session.seq ?? 0
@@ -1228,9 +1269,10 @@ export function apply(ctx, rawConfig = {}) {
       let outcome = await runEngine(agent, target, signal)
       if (outcome.reason === 'already-compacting') return next()
       if (!outcome.ok) {
-        // Whole-history summarization likely exceeded the target window: try a smaller earlier prefix.
+        // Whole-history summarization likely exceeded the target window: compact
+        // earlier prefixes, one round at a time, until the surface fits again.
         const partial = await compactPartialPrefix(agent, target, info, signal)
-        if (partial) outcome = { ok: true, result: partial.result, beforeGen: partial.beforeGen, afterGen: partial.afterGen, partial: true }
+        if (partial) outcome = { ok: true, result: { ...partial.result, shadowedTokenCount: partial.shadowedTotal }, beforeGen: partial.beforeGen, afterGen: partial.afterGen, partial: true, rounds: partial.rounds, shadowedTotal: partial.shadowedTotal }
       }
       if (!outcome.ok) {
         const extra = { sid: session.id, ok: false, provider, model, step: stepKey, reason: outcome.reason, ...(outcome.error ? { error: errorMessage(outcome.error).slice(0, 400) } : {}) }
@@ -1241,8 +1283,8 @@ export function apply(ctx, rawConfig = {}) {
       recoveredSteps.set(session, stepKey)
       const st = state.get(session)
       if (st) st.triggeredSeq = session.seq ?? 0
-      audit.write('overflow-recovery', { sid: session.id, ok: true, provider, model, step: stepKey, shadowed: outcome.result?.shadowedTokenCount ?? null, partial: outcome.partial === true })
-      log('info', `cross-channel-compaction: overflow recovery compacted ${route}${outcome.partial ? ' (partial prefix)' : ''} — shadowed ~${outcome.result?.shadowedTokenCount} tokens, retrying step ${stepKey}`)
+      audit.write('overflow-recovery', { sid: session.id, ok: true, provider, model, step: stepKey, shadowed: outcome.result?.shadowedTokenCount ?? null, partial: outcome.partial === true, ...(outcome.rounds ? { rounds: outcome.rounds, shadowedTotal: outcome.shadowedTotal } : {}) })
+      log('info', `cross-channel-compaction: overflow recovery compacted ${route}${outcome.partial ? ` (partial prefix ×${outcome.rounds ?? 1})` : ''} — shadowed ~${outcome.result?.shadowedTokenCount} tokens, retrying step ${stepKey}`)
       return { kind: 'retry' }
     } catch (error) {
       audit.write('overflow-recovery', { sid: session.id, ok: false, provider, model, step: stepKey, error: errorMessage(error).slice(0, 400) })
@@ -1359,5 +1401,4 @@ export function apply(ctx, rawConfig = {}) {
   }, 'cross-channel-compaction.cleanup')
   log('info', `cross-channel-compaction: armed — auto-detecting lanes (no provider/model lists); fold signature ${cfg.foldSignatureRatio}/hard ${cfg.foldHardRatio}/slope ${cfg.foldSlopeThreshold}; compact at ${(cfg.realUsageThresholdRatio * 100).toFixed(0)}% of effective window or ${cfg.absoluteTokenThreshold} tokens; audit → ${audit.file}`)
 }
-
 

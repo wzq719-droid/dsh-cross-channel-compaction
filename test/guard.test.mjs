@@ -50,7 +50,10 @@ function makeSession(provider, model, id = 's1') {
       if (opts?.surfaceOp === 'append') nodes.push(ev.seq)
       if (opts?.surfaceOp && typeof opts.surfaceOp === 'object' && opts.surfaceOp.op === 'replace') {
         const i = nodes.indexOf(opts.surfaceOp.startSeq)
-        if (i >= 0) nodes.splice(i, opts.surfaceOp.endSeq - opts.surfaceOp.startSeq + 1, ev.seq)
+        const j = nodes.indexOf(opts.surfaceOp.endSeq)
+        // Replace the inclusive positional range (seqs may have gaps: an
+        // earlier compaction checkpoint sits between original log seqs).
+        if (i >= 0 && j >= i) nodes.splice(i, j - i + 1, ev.seq)
         s.surface.replaceGeneration += 1
       }
       return ev
@@ -383,7 +386,128 @@ test('partial-prefix fallback: whole-history overflow error in summary falls bac
   t.ctx.get('llm').stream = origStream
 })
 
+// ---- v1.2.2 regressions: overflow / near-overflow blind spots ----
+// Incident 2026-12-22 (session "爸爸的音乐搭子"): a 1.02M-token surface was
+// switched onto routes bili does not fold. Cold-start conservatism let the
+// over-window request through, and the overflow fallback compacted one prefix
+// only — 26k tokens out of a 1M surface against a 100k window.
 
+test('regression: a cold-start route already over its window compacts instead of waiting for samples', async () => {
+  const t = makeCtx()
+  const { dir } = await mount(t.ctx, { realUsageThresholdRatio: 0.5 })
+  const s = makeSession('brand-new-relay', 'mystery-model-7')
+  seed(s, 'brand-new-relay', 'mystery-model-7')
+  // One sample only (still cold), but the predicted prompt fills the whole 1M window.
+  t.setUsage(1050000, 1000000)
+  const decision = await firePreStep(t.ctx, s, { provider: 'brand-new-relay', model: 'mystery-model-7' })
+  assert.equal(decision.kind, 'enter', 'step decision preserved')
+  assert.equal(counts.engine, 1, 'forced compaction ran despite the cold-start verdict')
+  assert.equal(t.calls.summary, 1)
+  const guard = auditRows(dir).filter(r => r.kind === 'guard').at(-1)
+  assert.equal(guard.verdict, 'unknown', 'still a cold-start verdict')
+  assert.equal(guard.bail, 'compacted')
+  assert.equal(guard.forced, 'over-window')
+  assert.equal(guard.armed, true)
+})
+
+test('regression: a cold-start route below its window stays conservative; a folded lane is never forced', async () => {
+  const t = makeCtx()
+  const { dir } = await mount(t.ctx, { realUsageThresholdRatio: 0.5 })
+  const s = makeSession('brand-new-relay', 'm')
+  seed(s, 'brand-new-relay', 'm')
+  // 60% of the window with one sample: cold start, but there is still room.
+  t.setUsage(600000, 500000)
+  await firePreStep(t.ctx, s, { provider: 'brand-new-relay', model: 'm' })
+  let guard = auditRows(dir).filter(r => r.kind === 'guard').at(-1)
+  assert.equal(guard.bail, 'cold-start')
+  assert.equal(counts.engine, 0)
+  // A bili-folded lane reports a tiny prompt although the local surface is
+  // over the window: the folding guard still wins and nothing is compacted.
+  const folded = makeSession('bili-lane', 'deepseek-flash')
+  seed(folded, 'bili-lane', 'deepseek-flash')
+  t.setUsage(200000, 1500000)
+  await firePreStep(t.ctx, folded, { provider: 'bili-lane', model: 'deepseek-flash' })
+  t.setUsage(210000, 1600000)
+  await firePreStep(t.ctx, folded, { provider: 'bili-lane', model: 'deepseek-flash' })
+  guard = auditRows(dir).filter(r => r.kind === 'guard' && r.provider === 'bili-lane').at(-1)
+  assert.equal(guard.bail, 'folding-guard', JSON.stringify(guard).slice(0, 400))
+  assert.equal(counts.engine, 0, 'folded lane never forced')
+})
+
+test('regression: overflow recovery iterates partial prefixes until the surface is back inside the window', async () => {
+  const t = makeCtx({ declaredWindow: 1000000, defaultMaxTokens: 64000 })
+  const { dir } = await mount(t.ctx, { realUsageThresholdRatio: 0.5 })
+  const s = makeSession('buddy', 'hy4flash-free')
+  seed(s, 'buddy', 'hy4flash-free', 40) // 1 system head + 80 message nodes
+  const agent = { session: s, options: { provider: 'buddy', model: 'hy4flash-free' } }
+  const meter = t.ctx.get('tokenMeter')
+  const origMeasure = meter.measure
+  const perNode = 10000
+  // Price every message like a big one, so the whole-history summary request
+  // cannot fit the real 100k window and the engine falls back to prefixes.
+  meter.estimateMessage = () => perNode
+  meter.measure = (sess) => {
+    const m = origMeasure(sess)
+    const n = sess.surface.nodes.length
+    return { ...m, totalTokens: n * perNode, surfaceTokens: n * perNode, nodes: m.nodes.map(x => ({ ...x, tokens: perNode, heuristicTokens: perNode })) }
+  }
+  // The upstream confirms the real window is 100k while the surface is 810k.
+  const action = await t.ctx.waterfall(scopeTarget(agent, undefined), 'agent/request-error',
+    { agent, turn: 1, step: 1, provider: 'buddy', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'prompt is too long: 100001 tokens > 100000 maximum' }, signal: new AbortController().signal },
+    async () => undefined)
+  meter.measure = origMeasure
+  assert.deepEqual(action, { kind: 'retry' })
+  const rows = auditRows(dir)
+  const rec = rows.find(r => r.kind === 'overflow-recovery' && r.ok === true)
+  assert.ok(rec, 'recovery succeeded: ' + JSON.stringify(rows.filter(r => r.kind === 'overflow-recovery' || r.kind === 'partial-compact-failed')).slice(0, 700))
+  assert.equal(rec.partial, true)
+  assert.ok(rec.rounds > 1, 'compacted more than one prefix, got ' + rec.rounds)
+  assert.ok(rec.shadowedTotal > 0)
+  // Back inside the 100k window: the surface no longer exceeds it.
+  const finalSurface = s.surface.nodes.length * perNode
+  assert.ok(finalSurface <= 100000, `surface ${finalSurface} should fit the 100k window`)
+  // Every round was its own legal compaction bracket.
+  const starts = s._events.filter(e => e.type === 'compaction/start').length
+  const ends = s._events.filter(e => e.type === 'compaction/end')
+  assert.equal(starts, ends.length, 'brackets balanced')
+  const clean = ends.filter(e => !e.data.error).length
+  assert.equal(clean, rec.rounds, 'one clean transaction per round (plus the failed whole-history attempt)')
+  assert.equal(s._events.filter(e => e.type === 'compaction/summary').length, rec.rounds)
+  assert.equal(t.calls.summary, rec.rounds, 'one summary call per round; no wasted whole-history stream')
+})
+
+test('regression: partial prefix recovery reports failure when the first prefix cannot be summarized', async () => {
+  const t = makeCtx({ declaredWindow: 1000000, defaultMaxTokens: 64000 })
+  const { dir } = await mount(t.ctx, { realUsageThresholdRatio: 0.5 })
+  const s = makeSession('buddy', 'hy4flash-free')
+  seed(s, 'buddy', 'hy4flash-free', 40)
+  const agent = { session: s, options: { provider: 'buddy', model: 'hy4flash-free' } }
+  const meter = t.ctx.get('tokenMeter')
+  const origMeasure = meter.measure
+  const perNode = 10000
+  meter.estimateMessage = () => perNode
+  meter.measure = (sess) => {
+    const m = origMeasure(sess)
+    const n = sess.surface.nodes.length
+    return { ...m, totalTokens: n * perNode, surfaceTokens: n * perNode, nodes: m.nodes.map(x => ({ ...x, tokens: perNode, heuristicTokens: perNode })) }
+  }
+  const origStream = t.ctx.get('llm').stream
+  t.ctx.get('llm').stream = async function* () { throw new Error('upstream exploded') }
+  const action = await t.ctx.waterfall(scopeTarget(agent, undefined), 'agent/request-error',
+    { agent, turn: 1, step: 1, provider: 'buddy', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'prompt is too long: 100001 tokens > 100000 maximum' }, signal: new AbortController().signal },
+    async () => undefined)
+  meter.measure = origMeasure
+  t.ctx.get('llm').stream = origStream
+  assert.equal(action, undefined, 'no retry when nothing shrank')
+  const rows = auditRows(dir)
+  const failed = rows.find(r => r.kind === 'overflow-recovery')
+  assert.ok(failed && failed.ok === false, JSON.stringify(rows.filter(r => r.kind === 'overflow-recovery')).slice(0, 500))
+  assert.ok(rows.some(r => r.kind === 'partial-compact-failed' && r.round === 1), 'the failing round is audited')
+  assert.equal(s.surface.replaceGeneration, 1, 'no checkpoint landed')
+  const starts = s._events.filter(e => e.type === 'compaction/start').length
+  const ends = s._events.filter(e => e.type === 'compaction/end')
+  assert.equal(starts, ends.length, 'failed brackets are still closed')
+})
 
 
 
